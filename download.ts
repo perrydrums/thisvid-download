@@ -4,6 +4,7 @@
  */
 
 import * as cheerio from "cheerio";
+import dotenv from "dotenv";
 import { createWriteStream } from "node:fs";
 import { mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -51,6 +52,41 @@ function xferCaption(transferred: number, totalKnown?: number): string {
 
 function spinnerFrame(): string {
   return "|/-\\"[Math.floor(Date.now() / 200) % 4];
+}
+
+/** Periodic status updates for long-running parallel phases. */
+class PhaseProgress {
+  private completed = 0;
+  private lastLogAt = 0;
+  private readonly startedAt = Date.now();
+
+  constructor(
+    private readonly label: string,
+    private readonly total: number,
+    private readonly logEveryMs = 2000,
+    private readonly emit: (line: string) => void = (line) => console.log(line),
+  ) {}
+
+  tick(extra?: string): void {
+    this.completed++;
+    const now = Date.now();
+    const step = Math.max(1, Math.floor(this.total / 50));
+    const shouldLog =
+      this.completed === this.total ||
+      this.completed === 1 ||
+      this.completed % step === 0 ||
+      now - this.lastLogAt >= this.logEveryMs;
+    if (!shouldLog) return;
+    this.lastLogAt = now;
+    const pct = this.total
+      ? ((this.completed / this.total) * 100).toFixed(1)
+      : "100.0";
+    const elapsed = ((now - this.startedAt) / 1000).toFixed(0);
+    const suffix = extra ? ` — ${extra}` : "";
+    this.emit(
+      `[${this.label}] ${this.completed}/${this.total} (${pct}%) — ${elapsed}s${suffix}`,
+    );
+  }
 }
 
 function disposeDownloadBar(mb: CliMultiBar | undefined, bar: CliBar | undefined): void {
@@ -164,8 +200,19 @@ interface StreamDownloadProgress {
   progressLabel?: string;
 }
 
-/** Optional Cookie header from `--cookie` or THISVID_COOKIE (may help some listings). */
+/** Optional Cookie header from `--cookie`, `.env`, or THISVID_COOKIE. */
 let sessionCookieHeader: string | undefined;
+
+function loadEnvFile(): void {
+  const result = dotenv.config({ path: path.join(process.cwd(), ".env") });
+  if (result.error && (result.error as NodeJS.ErrnoException).code !== "ENOENT") {
+    console.warn("Could not read .env:", result.error.message);
+  }
+}
+
+function resolveSessionCookie(cliCookie?: string): string | undefined {
+  return cliCookie?.trim() || process.env.THISVID_COOKIE?.trim() || undefined;
+}
 
 /** Regex from plan: flashvars video_url wrapped as function/0/<url>/ */
 const VIDEO_URL_REGEX =
@@ -251,12 +298,18 @@ function parseLastPage(html: string): number {
   return 1;
 }
 
-function extractVideoLinksFromListing(html: string): string[] {
+function extractVideoLinksFromListing(
+  html: string,
+  includePrivate: boolean,
+  privateOnly = false,
+): string[] {
   const $ = cheerio.load(html);
   const urls: string[] = [];
   $("a.tumbpu").each((_, el) => {
     const thumb = $(el).find("span.thumb");
-    if (thumb.hasClass("private")) return;
+    const isPrivate = thumb.hasClass("private");
+    if (privateOnly && !isPrivate) return;
+    if (!includePrivate && isPrivate) return;
     const href = $(el).attr("href");
     if (!href) return;
     if (!href.includes("/videos/")) return;
@@ -458,15 +511,29 @@ function sanitizeFilename(title: string): string {
   return cleaned.length ? cleaned : "video";
 }
 
+type DownloadJob = {
+  url: string;
+  mp4Url: string;
+  title: string;
+  slug: string;
+  rnd?: string;
+};
+
 function parseArgs(argv: string[]): {
-  listingUrl: string;
+  listingUrl?: string;
+  testVideoUrl?: string;
+  testPrivateListing: boolean;
   categoryFilter?: string;
   cookie?: string;
+  includePrivate: boolean;
   maxStorageGiB?: number;
 } {
   const args = argv.slice(2);
   let categoryFilter: string | undefined;
   let cookie: string | undefined;
+  let includePrivate = false;
+  let testVideoUrl: string | undefined;
+  let testPrivateListing = false;
   let maxStorageGiB: number | undefined;
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -477,6 +544,22 @@ function parseArgs(argv: string[]): {
     }
     if (a === "--cookie") {
       cookie = args[++i];
+      continue;
+    }
+    if (a === "--include-private") {
+      includePrivate = true;
+      continue;
+    }
+    if (a === "--test") {
+      testVideoUrl = args[++i];
+      if (!testVideoUrl) {
+        console.error("--test requires a video page URL");
+        process.exit(1);
+      }
+      continue;
+    }
+    if (a === "--test-private") {
+      testPrivateListing = true;
       continue;
     }
     if (a === "--max-gb" || a === "--max-storage-gb") {
@@ -492,22 +575,188 @@ function parseArgs(argv: string[]): {
     if (!a.startsWith("-")) positional.push(a);
   }
   const listingUrl = positional[0];
-  if (!listingUrl) {
+  const isTest = !!testVideoUrl || testPrivateListing;
+
+  if (!isTest && !listingUrl) {
     console.error(
-      "Usage: npx tsx download.ts <listing-url> [--category <substring>] [--cookie \"name=value; ...\"] [--max-gb <GiB>]",
+      "Usage: npx tsx download.ts <listing-url> [--category <substring>] [--cookie \"…\"] [--include-private] [--max-gb <GiB>]",
     );
     console.error(
       'Example: npx tsx download.ts "https://thisvid.com/members/3129565/favourite_videos/1/" --category scat',
     );
     console.error(
-      "Cookie (recommended): export THISVID_COOKIE='session_id=…; kt_ips=…' or pass --cookie \"…\"",
+      "Cookie: put THISVID_COOKIE=… in .env (see .env.example), export it, or pass --cookie \"…\"",
+    );
+    console.error(
+      "Test cookie (private video): --test <video-page-url>",
+    );
+    console.error(
+      '  or: --test-private "https://thisvid.com/members/…/favourite_videos/1/"',
+    );
+    console.error(
+      "Private listings are included automatically when a cookie is set, or use --include-private (still needs cookie to fetch video pages).",
     );
     console.error(
       "Storage cap: --max-gb 50  (skip new downloads when ./videos would exceed this total size)",
     );
     process.exit(1);
   }
-  return { listingUrl, categoryFilter, cookie, maxStorageGiB };
+
+  if (testPrivateListing && !testVideoUrl && !listingUrl) {
+    console.error(
+      '--test-private needs a listing URL, e.g. --test-private "https://thisvid.com/members/…/favourite_videos/1/"',
+    );
+    process.exit(1);
+  }
+
+  return {
+    listingUrl,
+    testVideoUrl,
+    testPrivateListing,
+    categoryFilter,
+    cookie,
+    includePrivate,
+    maxStorageGiB,
+  };
+}
+
+async function resolveVideoFromWatchPage(watchPageUrl: string): Promise<DownloadJob> {
+  const html = await fetchText(watchPageUrl);
+  const title = parseVideoTitle(html);
+  const cats = parseCategories(html).join(", ");
+
+  if (/sign\s*in|log\s*in/i.test(html) && !extractMp4Url(html)) {
+    throw new Error(
+      "Page looks like a login wall — check THISVID_COOKIE in .env (expired or incomplete?)",
+    );
+  }
+
+  const rawMp4Url = extractMp4Url(html);
+  if (!rawMp4Url) {
+    throw new Error(
+      "No MP4 URL in page HTML (private/embed-only, or cookie lacks access).",
+    );
+  }
+
+  const licenseCode = extractLicenseCode(html);
+  const mp4Url = licenseCode
+    ? kvsDescrambleUrl("function/0/" + rawMp4Url, licenseCode)
+    : rawMp4Url;
+  const rnd = extractFlashvarsRnd(html);
+  const slug =
+    path.basename(new URL(watchPageUrl).pathname).replace(/\/$/, "") || "video";
+
+  console.log(`  Title: ${title ?? "(unknown)"}`);
+  if (cats) console.log(`  Categories: ${cats}`);
+  console.log(`  Slug: ${slug}`);
+  console.log(`  MP4 source: ${rawMp4Url.slice(0, 80)}…`);
+
+  return { url: watchPageUrl, mp4Url, title: title ?? slug, slug, rnd };
+}
+
+async function runCookieTest(watchPageUrl: string): Promise<void> {
+  console.log("Cookie test — single video download");
+  console.log("Watch page:", watchPageUrl);
+  console.log(`Cookie: set (${sessionCookieHeader!.length} chars from .env / --cookie)`);
+
+  console.log("\n1/3 Fetching watch page…");
+  const job = await resolveVideoFromWatchPage(watchPageUrl);
+
+  await mkdir(OUTPUT_DIR, { recursive: true });
+  const fileName = `_cookie-test-${sanitizeFilename(job.slug)}.mp4`;
+  const filePath = path.join(OUTPUT_DIR, fileName);
+
+  console.log("\n2/3 Downloading file…");
+  console.log(`  → ${filePath}`);
+  await streamDownload(filePath, job.mp4Url, job.url, job.rnd, {
+    progressLabel: fileName,
+  });
+
+  const { stat } = await import("node:fs/promises");
+  const size = (await stat(filePath)).size;
+  console.log("\n3/3 OK — cookie works for this video.");
+  console.log(`  Saved ${formatTransferredBytes(size)} to ${filePath}`);
+  console.log("You can delete the test file and run the full listing download.");
+}
+
+type ScanJob =
+  | { url: string; skip: true; reason: string }
+  | ({ url: string; skip: false } & DownloadJob);
+
+async function scanVideoPage(
+  url: string,
+  categoryFilter?: string,
+): Promise<ScanJob> {
+  try {
+    const html = await fetchText(url);
+    const cats = parseCategories(html);
+    const catsJoined = cats.join(", ");
+
+    if (categoryFilter) {
+      const needle = categoryFilter.toLowerCase();
+      const match = cats.some((c) => c.toLowerCase().includes(needle));
+      if (!match) {
+        return {
+          url,
+          skip: true,
+          reason: `category mismatch (${catsJoined || "none"})`,
+        };
+      }
+    }
+
+    const rawMp4Url = extractMp4Url(html);
+    if (!rawMp4Url) {
+      return {
+        url,
+        skip: true,
+        reason: "no MP4 URL in page (private/embed only?)",
+      };
+    }
+
+    const licenseCode = extractLicenseCode(html);
+    const mp4Url = licenseCode
+      ? kvsDescrambleUrl("function/0/" + rawMp4Url, licenseCode)
+      : rawMp4Url;
+    const rnd = extractFlashvarsRnd(html);
+    const slug =
+      path.basename(new URL(url).pathname).replace(/\/$/, "") || "video";
+    const title = parseVideoTitle(html) ?? slug;
+
+    return { url, skip: false, mp4Url, title, slug, rnd };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { url, skip: true, reason: msg };
+  }
+}
+
+function createDownloadProgressBar(
+  multiBar: CliMultiBar,
+  progressLabel: string,
+  totalBytes?: number,
+): CliBar {
+  return multiBar.create(
+    totalBytes ?? 1,
+    0,
+    {
+      title: truncateForProgressTitle(progressLabel, 42),
+      xfer: xferCaption(0, totalBytes),
+    },
+    totalBytes !== undefined
+      ? {
+          format:
+            "| {title} | {bar} | {percentage}% | {eta_formatted} | {xfer}",
+          stopOnComplete: false,
+        }
+      : {
+          stopOnComplete: false,
+          barsize: 16,
+          format: (_, params: { value: number }, payload) => {
+            const title =
+              typeof payload.title === "string" ? payload.title : "download";
+            return `| ${title} | [--${spinnerFrame()}--] | ${xferCaption(params.value)}`;
+          },
+        },
+  );
 }
 
 async function streamDownload(
@@ -521,9 +770,11 @@ async function streamDownload(
   const multiBar = progress?.multiBar;
   const progressLabel = progress?.progressLabel;
 
+  let bar: CliBar | undefined;
+  let barTotalBytes: number | undefined;
+
   let lastErr: unknown;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    let bar: CliBar | undefined;
     let reservedKnownBytes = 0;
     try {
       const res = await fetchVideoResponseFollowingRedirects(
@@ -552,31 +803,16 @@ async function streamDownload(
       }
 
       if (multiBar !== undefined && progressLabel !== undefined) {
-        bar = multiBar.create(
-          totalBytes ?? 1,
-          0,
-          {
-            title: truncateForProgressTitle(progressLabel, 42),
-            xfer: xferCaption(0, totalBytes),
-          },
-          totalBytes !== undefined
-            ? {
-                format:
-                  "| {title} | {bar} | {percentage}% | {eta_formatted} | {xfer}",
-                stopOnComplete: false,
-              }
-            : {
-                stopOnComplete: false,
-                barsize: 16,
-                format: (_, params: { value: number }, payload) => {
-                  const title =
-                    typeof payload.title === "string"
-                      ? payload.title
-                      : "download";
-                  return `| ${title} | [--${spinnerFrame()}--] | ${xferCaption(params.value)}`;
-                },
-              },
-        );
+        if (bar === undefined) {
+          bar = createDownloadProgressBar(multiBar, progressLabel, totalBytes);
+          barTotalBytes = totalBytes;
+        } else if (totalBytes !== undefined && barTotalBytes !== totalBytes) {
+          bar.setTotal(totalBytes);
+          barTotalBytes = totalBytes;
+        }
+        if (attempt > 0) {
+          bar.update(0, { xfer: xferCaption(0, barTotalBytes) });
+        }
       }
 
       await mkdir(path.dirname(filePath), { recursive: true });
@@ -617,6 +853,7 @@ async function streamDownload(
       if (bar !== undefined && totalBytes !== undefined) {
         bar.update(totalBytes, { xfer: xferCaption(totalBytes, totalBytes) });
       }
+      disposeDownloadBar(multiBar, bar);
       return;
     } catch (e) {
       lastErr = e;
@@ -632,15 +869,15 @@ async function streamDownload(
         msg.includes("ECONNRESET") ||
         msg.includes("ETIMEDOUT");
       if (!retryable || attempt === MAX_RETRIES - 1) break;
+      await unlink(filePath).catch(() => {});
       await sleep(INITIAL_BACKOFF_MS * 2 ** attempt);
     } finally {
-      disposeDownloadBar(multiBar, bar);
       if (reservedKnownBytes > 0 && storageLimit) {
         await storageReleaseKnownBytes(storageLimit, reservedKnownBytes);
-        reservedKnownBytes = 0;
       }
     }
   }
+  disposeDownloadBar(multiBar, bar);
   throw lastErr instanceof Error
     ? lastErr
     : new Error(`download failed after ${MAX_RETRIES} tries: ${videoUrl}`);
@@ -649,25 +886,71 @@ async function streamDownload(
 async function main(): Promise<void> {
   const {
     listingUrl: listingUrlRaw,
+    testVideoUrl,
+    testPrivateListing,
     categoryFilter,
     cookie: cookieCli,
+    includePrivate: includePrivateCli,
     maxStorageGiB,
   } = parseArgs(process.argv);
 
+  loadEnvFile();
+  sessionCookieHeader = resolveSessionCookie(cookieCli);
 
-  const cookie = "wpcc=dismiss; PHPSESSID=a0ddaff917eb20b78585c39bb816776d; kt_tcookie=1; _ym_uid=177408031811638070; _ym_d=1774080318; _ga=GA1.1.1790585976.1774440628; settings=%22.Video_Control%2Cnull%2Cvideo%2Cnull%2Cnull%7Bfilter%3A%20contrast(100%25)brightness(100%25)saturate(100%25)sepia(0%25)%20url(%23Sharpen0)%20url(%23MIRROR0)%20url(%23Video_Control_Gamma)%20url(%23my_chanel)%20url(%23unsharpy)%20!important%3Btransform%3Ascalex(1)%3Btransition%3A%200.5s%3B%7D%22; _ga_1J81RZNFH0=deleted; __nuvt=5c22d3f15bdad424d8762e87d7a114f3; __suvt=97839f403ce1409c184b632bfb04a02f; kt_member=d59683426d43b27608caefad38b1577f; kt_ips=77.248.142.189; kt_tcookie=1; kt_is_visited=1; _ym_isad=1; _ym_visorc=b; kt_qparams=dir%3Deat-fist-pigs; kt_vast_642926=38f1bb66865f7c273fd2dc302d9f28d1; _ga_1J81RZNFH0=GS2.1.s1778937860$o109$g1$t1778940858$j40$l0$h0";
+  if (testVideoUrl || testPrivateListing) {
+    if (!sessionCookieHeader) {
+      console.error(
+        "Cookie required for --test / --test-private. Set THISVID_COOKIE in .env (see .env.example).",
+      );
+      process.exit(1);
+    }
 
-  sessionCookieHeader =
-    cookie || process.env.THISVID_COOKIE?.trim() || undefined;
+    let watchUrl = testVideoUrl;
+    if (testPrivateListing) {
+      const listingHref = listingUrlRaw!;
+      console.log("Finding first private video on listing page 1…");
+      console.log("Listing:", listingHref);
+      const html = await fetchText(listingHref);
+      const privateLinks = extractVideoLinksFromListing(html, true, true);
+      if (privateLinks.length === 0) {
+        console.error(
+          "No private videos on page 1 (or cookie cannot see member listing).",
+        );
+        process.exit(1);
+      }
+      watchUrl = privateLinks[0]!;
+      console.log(`Found ${privateLinks.length} private link(s) on page 1; testing first.`);
+    }
+
+    try {
+      watchUrl = new URL(watchUrl!).href;
+    } catch {
+      console.error("Invalid video URL:", watchUrl);
+      process.exit(1);
+    }
+
+    await runCookieTest(watchUrl);
+    return;
+  }
+
+  const includePrivate = includePrivateCli || !!sessionCookieHeader;
+
   if (!sessionCookieHeader) {
     console.warn(
-      "No THISVID_COOKIE / --cookie (only needed if HTML requests return login or empty lists).",
+      "No cookie in .env (THISVID_COOKIE), env, or --cookie (needed for member listings and private videos).",
+    );
+  } else if (includePrivate) {
+    console.log("Including private video links from listings (session cookie set).");
+  }
+  if (includePrivate && !sessionCookieHeader) {
+    console.warn(
+      "--include-private without a cookie: private links may be listed but video pages will not download.",
     );
   }
 
   let listingParsed: URL;
   try {
-    listingParsed = new URL(listingUrlRaw);
+    listingParsed = new URL(listingUrlRaw!);
   } catch {
     console.error("Invalid URL:", listingUrlRaw);
     process.exit(1);
@@ -678,103 +961,43 @@ async function main(): Promise<void> {
     console.log("Category filter (substring, case-insensitive):", categoryFilter);
   }
 
+  console.log("Fetching first listing page…");
   const firstPageHtml = await fetchText(listingParsed.href);
   const lastPage = parseLastPage(firstPageHtml);
-  console.log(`Pages to fetch: 1–${lastPage}`);
+  console.log(`Pages to fetch: 1–${lastPage} (${FETCH_CONCURRENCY} concurrent)`);
 
+  const listingProgress = new PhaseProgress("listing pages", lastPage);
   const fetchLimit = pLimit(FETCH_CONCURRENCY);
   const pagePromises = Array.from({ length: lastPage }, (_, i) =>
-    fetchLimit(() =>
-      i === 0
-        ? Promise.resolve(firstPageHtml)
-        : fetchText(listingUrlForPage(listingParsed, i + 1)),
-    ),
+    fetchLimit(async () => {
+      const html =
+        i === 0
+          ? firstPageHtml
+          : await fetchText(listingUrlForPage(listingParsed, i + 1));
+      listingProgress.tick();
+      return html;
+    }),
   );
   const pagesHtml = await Promise.all(pagePromises);
+  console.log(`Listing pages done (${lastPage} pages).`);
 
   const seen = new Set<string>();
   const allVideoUrls: string[] = [];
   for (const html of pagesHtml) {
-    for (const u of extractVideoLinksFromListing(html)) {
+    for (const u of extractVideoLinksFromListing(html, includePrivate)) {
       if (seen.has(u)) continue;
       seen.add(u);
       allVideoUrls.push(u);
     }
   }
-  console.log(`Unique public video links: ${allVideoUrls.length}`);
-
-  type Job =
-    | { url: string; skip: true; reason: string }
-    | {
-        url: string;
-        skip: false;
-        mp4Url: string;
-        title: string;
-        /** URL path basename — stable unique filename stem */
-        slug: string;
-        /** KT Player rnd for get_file query string */
-        rnd?: string;
-      };
-
-  const fetchDetailLimit = pLimit(FETCH_CONCURRENCY);
-  const jobs = await Promise.all(
-    allVideoUrls.map((url) =>
-      fetchDetailLimit(async (): Promise<Job> => {
-        try {
-          const html = await fetchText(url);
-          const cats = parseCategories(html);
-          const catsJoined = cats.join(", ");
-
-          if (categoryFilter) {
-            const needle = categoryFilter.toLowerCase();
-            const match = cats.some((c) =>
-              c.toLowerCase().includes(needle),
-            );
-            if (!match) {
-              return {
-                url,
-                skip: true,
-                reason: `category mismatch (${catsJoined || "none"})`,
-              };
-            }
-          }
-
-          const rawMp4Url = extractMp4Url(html);
-          if (!rawMp4Url) {
-            return { url, skip: true, reason: "no MP4 URL in page (private/embed only?)" };
-          }
-
-          const licenseCode = extractLicenseCode(html);
-          const mp4Url = licenseCode
-            ? kvsDescrambleUrl("function/0/" + rawMp4Url, licenseCode)
-            : rawMp4Url;
-
-          const rnd = extractFlashvarsRnd(html);
-
-          const slug =
-            path.basename(new URL(url).pathname).replace(/\/$/, "") || "video";
-          const title = parseVideoTitle(html) ?? slug;
-
-          return { url, skip: false, mp4Url, title, slug, rnd };
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          return { url, skip: true, reason: msg };
-        }
-      }),
-    ),
+  console.log(
+    `Unique video links${includePrivate ? " (public + private)" : ""}: ${allVideoUrls.length}`,
   );
 
-  const toDownload = jobs.filter((j): j is Extract<Job, { skip: false }> => !j.skip);
-  const skipped = jobs.filter((j) => j.skip);
-
-  console.log(`Will download: ${toDownload.length}`);
-  console.log(`Skipped: ${skipped.length}`);
-  for (const s of skipped.slice(0, 20)) {
-    console.log(`  skip ${s.url} — ${s.reason}`);
-  }
-  if (skipped.length > 20) {
-    console.log(`  … and ${skipped.length - 20} more skipped`);
-  }
+  const scanTotal = allVideoUrls.length;
+  console.log(
+    `Pipeline: scan ${scanTotal} pages (${FETCH_CONCURRENCY} concurrent) + download matches as found (${DOWNLOAD_CONCURRENCY} concurrent) → ./videos`,
+  );
 
   let storageLimiter: StorageLimiter | undefined;
   if (maxStorageGiB !== undefined) {
@@ -796,14 +1019,25 @@ async function main(): Promise<void> {
     };
   }
 
-  // Sliding-window concurrency: when any download ends, the next job starts (not "wait for all 5").
-  const dlLimit = pLimit(DOWNLOAD_CONCURRENCY);
-  let ok = 0;
-  let fail = 0;
-  let skippedStorage = 0;
+  const scanStats = {
+    matched: 0,
+    categorySkip: 0,
+    noMp4: 0,
+    otherSkip: 0,
+  };
+  const dlStats = {
+    queued: 0,
+    done: 0,
+    ok: 0,
+    fail: 0,
+    exists: 0,
+    storageCap: 0,
+    duplicate: 0,
+  };
+  const skipped: Array<{ url: string; reason: string }> = [];
 
   const dlMultibar: CliMultiBar | undefined =
-    toDownload.length > 0
+    scanTotal > 0
       ? new cliPkg.MultiBar(
           {
             clearOnComplete: false,
@@ -821,23 +1055,44 @@ async function main(): Promise<void> {
         )
       : undefined;
 
-  await Promise.all(
-    toDownload.map((job, idx) =>
-      dlLimit(async () => {
-        const safeName = `${sanitizeFilename(job.slug)}.mp4`;
-        const filePath = path.join(OUTPUT_DIR, safeName);
+  const logStatus = (line: string): void => {
+    if (dlMultibar) dlMultibar.log(`${line}\n`);
+    else console.log(line);
+  };
 
+  const scanProgress = new PhaseProgress(
+    "video scan",
+    scanTotal,
+    2000,
+    logStatus,
+  );
+
+  const dlLimit = pLimit(DOWNLOAD_CONCURRENCY);
+  const downloadTasks: Promise<void>[] = [];
+  /** One active/queued download per output path (same slug from duplicate listing URLs). */
+  const downloadPathsActive = new Set<string>();
+
+  const enqueueDownload = (job: Extract<ScanJob, { skip: false }>): void => {
+    const safeName = `${sanitizeFilename(job.slug)}.mp4`;
+    const filePath = path.join(OUTPUT_DIR, safeName);
+    if (downloadPathsActive.has(filePath)) {
+      dlStats.duplicate++;
+      return;
+    }
+    downloadPathsActive.add(filePath);
+    dlStats.queued++;
+
+    downloadTasks.push(
+      dlLimit(async () => {
         try {
           const { stat } = await import("node:fs/promises");
           try {
             await stat(filePath);
-            dlMultibar?.log(
-              `[${idx + 1}/${toDownload.length}] exists, skip: ${safeName}\n`,
-            );
-            ok++;
+            dlStats.exists++;
+            logStatus(`exists, skip: ${safeName}`);
             return;
           } catch {
-            /* not exists */
+            /* not on disk */
           }
 
           await streamDownload(
@@ -845,35 +1100,83 @@ async function main(): Promise<void> {
             job.mp4Url,
             job.url,
             job.rnd,
-            {
-              multiBar: dlMultibar,
-              progressLabel: safeName,
-            },
+            { multiBar: dlMultibar, progressLabel: safeName },
             storageLimiter,
           );
-          ok++;
+          dlStats.ok++;
         } catch (e) {
           if (e instanceof StorageCapExceededError) {
-            skippedStorage++;
-            dlMultibar?.log(
-              `SKIP (storage cap): ${safeName} — ${job.url}\n`,
-            );
+            dlStats.storageCap++;
+            logStatus(`SKIP (storage cap): ${safeName} — ${job.url}`);
             return;
           }
-          fail++;
+          dlStats.fail++;
           const msg = e instanceof Error ? e.message : String(e);
-          dlMultibar?.log(`FAIL ${job.url}: ${msg}\n`);
+          logStatus(`FAIL ${job.url}: ${msg}`);
+        } finally {
+          downloadPathsActive.delete(filePath);
+          dlStats.done++;
         }
+      }),
+    );
+  };
+
+  const recordScanSkip = (result: Extract<ScanJob, { skip: true }>): void => {
+    skipped.push({ url: result.url, reason: result.reason });
+    if (result.reason.startsWith("category mismatch")) {
+      scanStats.categorySkip++;
+    } else if (result.reason.includes("no MP4 URL")) {
+      scanStats.noMp4++;
+    } else {
+      scanStats.otherSkip++;
+    }
+  };
+
+  const scanStatusExtra = (): string => {
+    const scanPart = categoryFilter
+      ? `matched ${scanStats.matched}, category skip ${scanStats.categorySkip}, no MP4 ${scanStats.noMp4}, other skip ${scanStats.otherSkip}`
+      : `matched ${scanStats.matched}, no MP4 ${scanStats.noMp4}, other skip ${scanStats.otherSkip}`;
+    return `${scanPart} | dl queued ${dlStats.queued}, done ${dlStats.done} (ok ${dlStats.ok})`;
+  };
+
+  const fetchDetailLimit = pLimit(FETCH_CONCURRENCY);
+  await Promise.all(
+    allVideoUrls.map((url) =>
+      fetchDetailLimit(async () => {
+        const result = await scanVideoPage(url, categoryFilter);
+        if (result.skip) {
+          recordScanSkip(result);
+        } else {
+          scanStats.matched++;
+          enqueueDownload(result);
+        }
+        scanProgress.tick(scanStatusExtra());
       }),
     ),
   );
 
+  console.log("Video scan complete; waiting for in-flight downloads…");
+  await Promise.all(downloadTasks);
   dlMultibar?.stop();
-  let summary = `Done. Downloaded OK: ${ok}, failed: ${fail}`;
-  if (skippedStorage > 0) {
-    summary += `, skipped (storage cap): ${skippedStorage}`;
+
+  console.log(
+    `Scan: ${scanStats.matched} matched, ${skipped.length} skipped (${scanStats.categorySkip} category, ${scanStats.noMp4} no MP4, ${scanStats.otherSkip} other)`,
+  );
+  for (const s of skipped.slice(0, 20)) {
+    console.log(`  skip ${s.url} — ${s.reason}`);
   }
-  console.log(summary);
+  if (skipped.length > 20) {
+    console.log(`  … and ${skipped.length - 20} more skipped`);
+  }
+
+  let summary = `Done. Downloaded OK: ${dlStats.ok}, already on disk: ${dlStats.exists}, failed: ${dlStats.fail}`;
+  if (dlStats.duplicate > 0) {
+    summary += `, duplicate listing URLs skipped: ${dlStats.duplicate}`;
+  }
+  if (dlStats.storageCap > 0) {
+    summary += `, skipped (storage cap): ${dlStats.storageCap}`;
+  }
+  logStatus(summary);
 }
 
 main().catch((e) => {
