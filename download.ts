@@ -1022,6 +1022,14 @@ async function main(): Promise<void> {
   console.log(
     `Unique video links${includePrivate ? " (public + private)" : ""}: ${allVideoUrls.length}`,
   );
+  if (categoryFilter) {
+    console.log(
+      `Category filter "${categoryFilter}" is applied while scanning — only matching videos are downloaded (not all ${allVideoUrls.length} links).`,
+    );
+    console.log(
+      "To download every favourite, omit --category. To only fetch new files, re-running is safe (existing files are skipped).",
+    );
+  }
 
   await mkdir(outputDir, { recursive: true });
 
@@ -1186,28 +1194,46 @@ async function main(): Promise<void> {
     ),
   );
 
-  console.log("Video scan complete; waiting for in-flight downloads…");
+  console.log("\nVideo scan complete; waiting for in-flight downloads…");
   await Promise.all(downloadTasks);
   dlMultibar?.stop();
 
-  console.log(
-    `Scan: ${scanStats.matched} matched, ${skipped.length} skipped (${scanStats.categorySkip} category, ${scanStats.noMp4} no MP4, ${scanStats.otherSkip} other)`,
-  );
+  console.log("\n--- Summary ---");
+  console.log(`Listing URLs scraped:     ${allVideoUrls.length}`);
+  if (categoryFilter) {
+    console.log(`Category "${categoryFilter}" matched: ${scanStats.matched}`);
+    console.log(`  Category mismatch:      ${scanStats.categorySkip}`);
+  } else {
+    console.log(`Videos with MP4 URL:      ${scanStats.matched}`);
+  }
+  console.log(`  No MP4 on page:         ${scanStats.noMp4}`);
+  if (scanStats.otherSkip > 0) {
+    console.log(`  Other scan errors:      ${scanStats.otherSkip}`);
+  }
+  console.log("Downloads this run:");
+  console.log(`  Newly downloaded:       ${dlStats.ok}`);
+  console.log(`  Already had file:       ${dlStats.exists}`);
+  console.log(`  Failed:                 ${dlStats.fail}`);
+  if (dlStats.duplicate > 0) {
+    console.log(`  Duplicate URLs skipped: ${dlStats.duplicate}`);
+  }
+  if (dlStats.storageCap > 0) {
+    console.log(`  Storage cap skipped:    ${dlStats.storageCap}`);
+  }
+  const expectedOnDisk = scanStats.matched;
+  const accountedFor = dlStats.ok + dlStats.exists + dlStats.fail;
+  if (accountedFor < expectedOnDisk) {
+    console.log(
+      `  (Queued: ${dlStats.queued}; still in flight or not started: ${expectedOnDisk - accountedFor})`,
+    );
+  }
+
   for (const s of skipped.slice(0, 20)) {
     console.log(`  skip ${s.url} — ${s.reason}`);
   }
   if (skipped.length > 20) {
-    console.log(`  … and ${skipped.length - 20} more skipped`);
+    console.log(`  … and ${skipped.length - 20} more skipped (see counts above)`);
   }
-
-  let summary = `Done. Downloaded OK: ${dlStats.ok}, already on disk: ${dlStats.exists}, failed: ${dlStats.fail}`;
-  if (dlStats.duplicate > 0) {
-    summary += `, duplicate listing URLs skipped: ${dlStats.duplicate}`;
-  }
-  if (dlStats.storageCap > 0) {
-    summary += `, skipped (storage cap): ${dlStats.storageCap}`;
-  }
-  logStatus(summary);
 }
 
 main().catch((e) => {
