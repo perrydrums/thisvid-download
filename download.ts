@@ -1,6 +1,6 @@
 /**
  * ThisVid bulk downloader: scrape listing pages, extract MP4 URLs from HTML,
- * optionally filter by category substring, stream downloads to ./videos.
+ * optionally filter by category substring, stream downloads to ./videos/<member-id>/.
  */
 
 import * as cheerio from "cheerio";
@@ -23,7 +23,22 @@ const DOWNLOAD_CONCURRENCY = 5;
 const MAX_RETRIES = 3;
 const INITIAL_BACKOFF_MS = 500;
 
-const OUTPUT_DIR = path.join(process.cwd(), "videos");
+const VIDEOS_ROOT = path.join(process.cwd(), "videos");
+
+/** Listings for these member IDs save directly under ./videos/ (no subfolder). */
+const FLAT_OUTPUT_MEMBER_IDS = new Set(["3129565"]);
+
+/** Member id from URLs like /members/6639837/favourite_videos/1/ */
+function extractMemberId(href: string): string | undefined {
+  const m = href.match(/\/members\/(\d+)(?:\/|$)/i);
+  return m?.[1];
+}
+
+function outputDirForListing(listingUrl: URL): string {
+  const memberId = extractMemberId(listingUrl.href);
+  if (!memberId || FLAT_OUTPUT_MEMBER_IDS.has(memberId)) return VIDEOS_ROOT;
+  return path.join(VIDEOS_ROOT, memberId);
+}
 
 type CliMultiBar = InstanceType<(typeof cliPkg)["MultiBar"]>;
 type CliBar = ReturnType<CliMultiBar["create"]>;
@@ -654,17 +669,21 @@ async function resolveVideoFromWatchPage(watchPageUrl: string): Promise<Download
   return { url: watchPageUrl, mp4Url, title: title ?? slug, slug, rnd };
 }
 
-async function runCookieTest(watchPageUrl: string): Promise<void> {
+async function runCookieTest(
+  watchPageUrl: string,
+  outputDir: string,
+): Promise<void> {
   console.log("Cookie test — single video download");
   console.log("Watch page:", watchPageUrl);
+  console.log("Output:", outputDir);
   console.log(`Cookie: set (${sessionCookieHeader!.length} chars from .env / --cookie)`);
 
   console.log("\n1/3 Fetching watch page…");
   const job = await resolveVideoFromWatchPage(watchPageUrl);
 
-  await mkdir(OUTPUT_DIR, { recursive: true });
+  await mkdir(outputDir, { recursive: true });
   const fileName = `_cookie-test-${sanitizeFilename(job.slug)}.mp4`;
-  const filePath = path.join(OUTPUT_DIR, fileName);
+  const filePath = path.join(outputDir, fileName);
 
   console.log("\n2/3 Downloading file…");
   console.log(`  → ${filePath}`);
@@ -929,7 +948,10 @@ async function main(): Promise<void> {
       process.exit(1);
     }
 
-    await runCookieTest(watchUrl);
+    const testOutputDir = listingUrlRaw
+      ? outputDirForListing(new URL(listingUrlRaw))
+      : VIDEOS_ROOT;
+    await runCookieTest(watchUrl, testOutputDir);
     return;
   }
 
@@ -956,7 +978,14 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  const outputDir = outputDirForListing(listingParsed);
+  const memberId = extractMemberId(listingParsed.href);
+
   console.log("Listing:", listingParsed.href);
+  console.log("Output directory:", outputDir);
+  if (memberId) {
+    console.log("Member ID:", memberId);
+  }
   if (categoryFilter) {
     console.log("Category filter (substring, case-insensitive):", categoryFilter);
   }
@@ -994,26 +1023,28 @@ async function main(): Promise<void> {
     `Unique video links${includePrivate ? " (public + private)" : ""}: ${allVideoUrls.length}`,
   );
 
+  await mkdir(outputDir, { recursive: true });
+
   const scanTotal = allVideoUrls.length;
   console.log(
-    `Pipeline: scan ${scanTotal} pages (${FETCH_CONCURRENCY} concurrent) + download matches as found (${DOWNLOAD_CONCURRENCY} concurrent) → ./videos`,
+    `Pipeline: scan ${scanTotal} pages (${FETCH_CONCURRENCY} concurrent) + download matches as found (${DOWNLOAD_CONCURRENCY} concurrent) → ${outputDir}`,
   );
 
   let storageLimiter: StorageLimiter | undefined;
   if (maxStorageGiB !== undefined) {
     const maxBytes = maxStorageGiB * 1024 ** 3;
-    const usedNow = await directoryByteSize(OUTPUT_DIR);
+    const usedNow = await directoryByteSize(outputDir);
     console.log(
-      `Storage cap: ${maxStorageGiB} GiB (${formatTransferredBytes(maxBytes)}); ./videos now ${formatTransferredBytes(usedNow)}`,
+      `Storage cap: ${maxStorageGiB} GiB (${formatTransferredBytes(maxBytes)}); output folder now ${formatTransferredBytes(usedNow)}`,
     );
     if (usedNow >= maxBytes) {
       console.warn(
-        "Videos folder is already at or over the cap; new downloads will not start.",
+        "Output folder is already at or over the cap; new downloads will not start.",
       );
     }
     storageLimiter = {
       maxBytes,
-      dirPath: OUTPUT_DIR,
+      dirPath: outputDir,
       mutex: new AsyncMutex(),
       reserved: 0,
     };
@@ -1074,7 +1105,7 @@ async function main(): Promise<void> {
 
   const enqueueDownload = (job: Extract<ScanJob, { skip: false }>): void => {
     const safeName = `${sanitizeFilename(job.slug)}.mp4`;
-    const filePath = path.join(OUTPUT_DIR, safeName);
+    const filePath = path.join(outputDir, safeName);
     if (downloadPathsActive.has(filePath)) {
       dlStats.duplicate++;
       return;
