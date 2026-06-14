@@ -6,7 +6,7 @@
 import * as cheerio from "cheerio";
 import dotenv from "dotenv";
 import { createWriteStream } from "node:fs";
-import { mkdir, unlink } from "node:fs/promises";
+import { appendFile, mkdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
@@ -24,6 +24,7 @@ const MAX_RETRIES = 3;
 const INITIAL_BACKOFF_MS = 500;
 
 const VIDEOS_ROOT = path.join(process.cwd(), "videos");
+const SLUG_INDEX_FILE = ".downloaded-slugs.txt";
 
 /** Listings for these member IDs save directly under ./videos/ (no subfolder). */
 const FLAT_OUTPUT_MEMBER_IDS = new Set(["3129565"]);
@@ -38,6 +39,58 @@ function outputDirForListing(listingUrl: URL): string {
   const memberId = extractMemberId(listingUrl.href);
   if (!memberId || FLAT_OUTPUT_MEMBER_IDS.has(memberId)) return VIDEOS_ROOT;
   return path.join(VIDEOS_ROOT, memberId);
+}
+
+/** Matches watch-page URLs in plain text (chat exports, one URL per line, etc.). */
+const THISVID_VIDEO_URL_RE =
+  /https?:\/\/(?:www\.)?thisvid\.com\/videos\/[a-z0-9_-]+\/?/gi;
+
+function extractThisVidVideoUrls(text: string): string[] {
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const m of text.matchAll(THISVID_VIDEO_URL_RE)) {
+    try {
+      const normalized = new URL(m[0]).href;
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      urls.push(normalized);
+    } catch {
+      /* skip malformed */
+    }
+  }
+  return urls;
+}
+
+async function readVideoUrlsFromFile(filePath: string): Promise<string[]> {
+  const abs = path.isAbsolute(filePath)
+    ? filePath
+    : path.join(process.cwd(), filePath);
+  let text: string;
+  try {
+    text = await readFile(abs, "utf8");
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`Cannot read URLs file ${abs}: ${msg}`);
+    process.exit(1);
+  }
+  const urls = extractThisVidVideoUrls(text);
+  if (urls.length === 0) {
+    console.error(`No thisvid.com/videos/… URLs found in ${abs}`);
+    process.exit(1);
+  }
+  return urls;
+}
+
+function resolveOutputDir(opts: {
+  outputSubdir?: string;
+  listingUrl?: URL;
+}): string {
+  if (opts.outputSubdir) {
+    if (path.isAbsolute(opts.outputSubdir)) return opts.outputSubdir;
+    return path.join(VIDEOS_ROOT, opts.outputSubdir.replace(/^\/+/, ""));
+  }
+  if (opts.listingUrl) return outputDirForListing(opts.listingUrl);
+  return VIDEOS_ROOT;
 }
 
 type CliMultiBar = InstanceType<(typeof cliPkg)["MultiBar"]>;
@@ -303,14 +356,40 @@ function listingUrlForPage(baseListingUrl: URL, pageNum: number): string {
   return out.href;
 }
 
+function pageNumFromListingHref(href: string): number | undefined {
+  const m = href.match(/\/(\d+)\/?$/);
+  if (m) return parseInt(m[1]!, 10);
+  return undefined;
+}
+
 function parseLastPage(html: string): number {
   const $ = cheerio.load(html);
-  const lastLink = $("ul.pagination-list li.pagination-last a").first();
-  const href = lastLink.attr("href");
-  if (!href) return 1;
-  const m = href.match(/\/(\d+)\/?$/);
-  if (m) return Math.max(1, parseInt(m[1]!, 10));
-  return 1;
+  const list = $("ul.pagination-list").first();
+  if (!list.length) return 1;
+
+  // Many-page listings expose a dedicated "last page" link.
+  const lastHref = list.find("li.pagination-last a").first().attr("href");
+  if (lastHref) {
+    const n = pageNumFromListingHref(lastHref);
+    if (n !== undefined) return Math.max(1, n);
+  }
+
+  // Short listings show every page number inline (no pagination-last).
+  let maxPage = 1;
+  list.find("a[href]").each((_, el) => {
+    const href = $(el).attr("href");
+    if (href) {
+      const fromHref = pageNumFromListingHref(href);
+      if (fromHref !== undefined) maxPage = Math.max(maxPage, fromHref);
+    }
+    const fromText = parseInt($(el).text().trim(), 10);
+    if (!Number.isNaN(fromText)) maxPage = Math.max(maxPage, fromText);
+  });
+  list.find("li.active span, li.active a").each((_, el) => {
+    const n = parseInt($(el).text().trim(), 10);
+    if (!Number.isNaN(n)) maxPage = Math.max(maxPage, n);
+  });
+  return maxPage;
 }
 
 function extractVideoLinksFromListing(
@@ -350,12 +429,56 @@ function parseCategories(html: string): string[] {
   return cats;
 }
 
+function parseVideoTags(html: string): string[] {
+  const $ = cheerio.load(html);
+  const tags: string[] = [];
+  $("ul.description li").each((_, li) => {
+    const span = $(li).find("span").first();
+    const label = span.text().trim().toLowerCase();
+    if (!label.startsWith("tags")) return;
+    $(li)
+      .find("a")
+      .each((__, a) => {
+        const t = $(a).text().trim();
+        if (t) tags.push(t);
+      });
+  });
+  return tags;
+}
+
 function parseVideoTitle(html: string): string | undefined {
   const $ = cheerio.load(html);
-  const h1 = $("div.headline h1").first().text().trim();
+  const h1 = $("h1").first().text().trim();
   if (h1) return h1;
+  const headline = $("div.headline h1").first().text().trim();
+  if (headline) return headline;
   const title = $("title").first().text().replace(/\s*-\s*ThisVid\.com\s*$/i, "").trim();
   return title || undefined;
+}
+
+function parseVideoAuthor(html: string): {
+  authorName?: string;
+  authorId?: string;
+} {
+  const $ = cheerio.load(html);
+  const authorLink = $("a.author").first();
+  if (!authorLink.length) return {};
+  const authorName = authorLink.text().trim() || undefined;
+  const href = authorLink.attr("href") ?? "";
+  const authorId = extractMemberId(href);
+  return { authorName, authorId };
+}
+
+function parseVideoPageMeta(
+  html: string,
+  pageUrl: string,
+): Pick<DownloadJob, "url" | "title" | "slug" | "authorName" | "authorId" | "tags"> {
+  const slug =
+    path.basename(new URL(pageUrl).pathname).replace(/\/$/, "") || "video";
+  const title = parseVideoTitle(html) ?? slug;
+  const { authorName, authorId } = parseVideoAuthor(html);
+  const tags = parseVideoTags(html);
+  return { url: pageUrl, title, slug, authorName, authorId, tags };
 }
 
 function extractMp4Url(html: string): string | undefined {
@@ -522,8 +645,99 @@ function sanitizeFilename(title: string): string {
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, "")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 180);
+    .slice(0, 200);
   return cleaned.length ? cleaned : "video";
+}
+
+/** `Title - Author (memberId) [tag1, tag2].mp4` from watch-page metadata. */
+function buildVideoFilename(job: Pick<
+  DownloadJob,
+  "title" | "slug" | "authorName" | "authorId" | "tags"
+>): string {
+  let label = job.title || job.slug;
+  if (job.authorName) {
+    label = `${label} - ${job.authorName}`;
+  }
+  if (job.authorId) {
+    label = `${label} (${job.authorId})`;
+  }
+  if (job.tags?.length) {
+    label = `${label} [${job.tags.join(", ")}]`;
+  }
+  return `${sanitizeFilename(label)}.mp4`;
+}
+
+/** Tracks video slugs / filenames already present anywhere under ./videos. */
+class GlobalVideoRegistry {
+  private readonly slugs = new Set<string>();
+  private readonly filenames = new Set<string>();
+
+  static async load(): Promise<GlobalVideoRegistry> {
+    const registry = new GlobalVideoRegistry();
+    await registry.scanVideosTree();
+    return registry;
+  }
+
+  get slugCount(): number {
+    return this.slugs.size;
+  }
+
+  get filenameCount(): number {
+    return this.filenames.size;
+  }
+
+  isAlreadyDownloaded(slug: string, filename: string): boolean {
+    return this.slugs.has(slug) || this.filenames.has(filename);
+  }
+
+  async register(slug: string, filename: string): Promise<void> {
+    if (!this.slugs.has(slug)) {
+      this.slugs.add(slug);
+      await mkdir(VIDEOS_ROOT, { recursive: true });
+      await appendFile(
+        path.join(VIDEOS_ROOT, SLUG_INDEX_FILE),
+        `${slug}\n`,
+        "utf8",
+      );
+    }
+    this.filenames.add(filename);
+  }
+
+  private async scanVideosTree(): Promise<void> {
+    const indexPath = path.join(VIDEOS_ROOT, SLUG_INDEX_FILE);
+    try {
+      const text = await readFile(indexPath, "utf8");
+      for (const line of text.split("\n")) {
+        const slug = line.trim();
+        if (slug) this.slugs.add(slug);
+      }
+    } catch {
+      /* no index yet */
+    }
+
+    const { readdir, stat } = await import("node:fs/promises");
+    const walk = async (dir: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".mp4")) {
+          this.filenames.add(entry.name);
+          const base = entry.name.slice(0, -4);
+          if (!base.includes(" - ") && /^[a-z0-9_-]+$/i.test(base)) {
+            this.slugs.add(base);
+          }
+        }
+      }
+    };
+    await walk(VIDEOS_ROOT);
+  }
 }
 
 type DownloadJob = {
@@ -531,6 +745,9 @@ type DownloadJob = {
   mp4Url: string;
   title: string;
   slug: string;
+  authorName?: string;
+  authorId?: string;
+  tags: string[];
   rnd?: string;
 };
 
@@ -542,6 +759,10 @@ function parseArgs(argv: string[]): {
   cookie?: string;
   includePrivate: boolean;
   maxStorageGiB?: number;
+  maxPages?: number;
+  urlsFile?: string;
+  outputSubdir?: string;
+  uniqueGlobally: boolean;
 } {
   const args = argv.slice(2);
   let categoryFilter: string | undefined;
@@ -550,6 +771,10 @@ function parseArgs(argv: string[]): {
   let testVideoUrl: string | undefined;
   let testPrivateListing = false;
   let maxStorageGiB: number | undefined;
+  let maxPages: number | undefined;
+  let urlsFile: string | undefined;
+  let outputSubdir: string | undefined;
+  let uniqueGlobally = false;
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -587,14 +812,50 @@ function parseArgs(argv: string[]): {
       maxStorageGiB = n;
       continue;
     }
+    if (a === "--max-pages" || a === "--pages") {
+      const raw = args[++i];
+      const n = raw === undefined ? NaN : Number.parseInt(raw, 10);
+      if (!Number.isFinite(n) || n < 1) {
+        console.error("--max-pages expects a positive integer, e.g. --max-pages 3");
+        process.exit(1);
+      }
+      maxPages = n;
+      continue;
+    }
+    if (a === "--urls-file" || a === "-f") {
+      urlsFile = args[++i];
+      if (!urlsFile) {
+        console.error("--urls-file requires a path to a text file");
+        process.exit(1);
+      }
+      continue;
+    }
+    if (a === "--output-dir" || a === "-o" || a === "--folder") {
+      outputSubdir = args[++i];
+      if (!outputSubdir) {
+        console.error(
+          "--output-dir / --folder requires a folder name, e.g. --folder lalala",
+        );
+        process.exit(1);
+      }
+      continue;
+    }
+    if (a === "--unique" || a === "-u") {
+      uniqueGlobally = true;
+      continue;
+    }
     if (!a.startsWith("-")) positional.push(a);
   }
   const listingUrl = positional[0];
   const isTest = !!testVideoUrl || testPrivateListing;
+  const isUrlsFile = !!urlsFile;
 
-  if (!isTest && !listingUrl) {
+  if (!isTest && !isUrlsFile && !listingUrl) {
     console.error(
-      "Usage: npx tsx download.ts <listing-url> [--category <substring>] [--cookie \"…\"] [--include-private] [--max-gb <GiB>]",
+      "Usage: npx tsx download.ts <listing-url> [options]",
+    );
+    console.error(
+      "   or: npx tsx download.ts --urls-file <file.txt> [--output-dir <name>] [options]",
     );
     console.error(
       'Example: npx tsx download.ts "https://thisvid.com/members/3129565/favourite_videos/1/" --category scat',
@@ -614,6 +875,23 @@ function parseArgs(argv: string[]): {
     console.error(
       "Storage cap: --max-gb 50  (skip new downloads when ./videos would exceed this total size)",
     );
+    console.error(
+      "Page limit: --max-pages 5  (only scrape listing pages 1–5; default is all pages)",
+    );
+    console.error(
+      "URL list: --urls-file urls.txt  (plain text; extracts https://thisvid.com/videos/… links)",
+    );
+    console.error(
+      "Output folder: --folder lalala  or  --output-dir lalala  → ./videos/lalala/",
+    );
+    console.error(
+      "Unique: --unique / -u  skip if video slug or filename exists anywhere under ./videos/",
+    );
+    process.exit(1);
+  }
+
+  if (isUrlsFile && listingUrl) {
+    console.error("Use either a listing URL or --urls-file, not both.");
     process.exit(1);
   }
 
@@ -632,12 +910,15 @@ function parseArgs(argv: string[]): {
     cookie,
     includePrivate,
     maxStorageGiB,
+    maxPages,
+    urlsFile,
+    outputSubdir,
+    uniqueGlobally,
   };
 }
 
 async function resolveVideoFromWatchPage(watchPageUrl: string): Promise<DownloadJob> {
   const html = await fetchText(watchPageUrl);
-  const title = parseVideoTitle(html);
   const cats = parseCategories(html).join(", ");
 
   if (/sign\s*in|log\s*in/i.test(html) && !extractMp4Url(html)) {
@@ -658,15 +939,21 @@ async function resolveVideoFromWatchPage(watchPageUrl: string): Promise<Download
     ? kvsDescrambleUrl("function/0/" + rawMp4Url, licenseCode)
     : rawMp4Url;
   const rnd = extractFlashvarsRnd(html);
-  const slug =
-    path.basename(new URL(watchPageUrl).pathname).replace(/\/$/, "") || "video";
+  const meta = parseVideoPageMeta(html, watchPageUrl);
 
-  console.log(`  Title: ${title ?? "(unknown)"}`);
+  console.log(`  Title: ${meta.title ?? "(unknown)"}`);
   if (cats) console.log(`  Categories: ${cats}`);
-  console.log(`  Slug: ${slug}`);
+  if (meta.tags.length) console.log(`  Tags: ${meta.tags.join(", ")}`);
+  if (meta.authorName) {
+    console.log(
+      `  Author: ${meta.authorName}${meta.authorId ? ` (${meta.authorId})` : ""}`,
+    );
+  }
+  console.log(`  Slug: ${meta.slug}`);
+  console.log(`  Filename: ${buildVideoFilename(meta)}`);
   console.log(`  MP4 source: ${rawMp4Url.slice(0, 80)}…`);
 
-  return { url: watchPageUrl, mp4Url, title: title ?? slug, slug, rnd };
+  return { ...meta, mp4Url, rnd };
 }
 
 async function runCookieTest(
@@ -682,7 +969,7 @@ async function runCookieTest(
   const job = await resolveVideoFromWatchPage(watchPageUrl);
 
   await mkdir(outputDir, { recursive: true });
-  const fileName = `_cookie-test-${sanitizeFilename(job.slug)}.mp4`;
+  const fileName = `_cookie-test-${buildVideoFilename(job)}`;
   const filePath = path.join(outputDir, fileName);
 
   console.log("\n2/3 Downloading file…");
@@ -737,11 +1024,9 @@ async function scanVideoPage(
       ? kvsDescrambleUrl("function/0/" + rawMp4Url, licenseCode)
       : rawMp4Url;
     const rnd = extractFlashvarsRnd(html);
-    const slug =
-      path.basename(new URL(url).pathname).replace(/\/$/, "") || "video";
-    const title = parseVideoTitle(html) ?? slug;
+    const meta = parseVideoPageMeta(html, url);
 
-    return { url, skip: false, mp4Url, title, slug, rnd };
+    return { ...meta, skip: false as const, mp4Url, rnd };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     return { url, skip: true, reason: msg };
@@ -902,132 +1187,35 @@ async function streamDownload(
     : new Error(`download failed after ${MAX_RETRIES} tries: ${videoUrl}`);
 }
 
-async function main(): Promise<void> {
+async function runDownloadPipeline(params: {
+  allVideoUrls: string[];
+  outputDir: string;
+  categoryFilter?: string;
+  maxStorageGiB?: number;
+  sourceDescription: string;
+  uniqueGlobally?: boolean;
+}): Promise<void> {
   const {
-    listingUrl: listingUrlRaw,
-    testVideoUrl,
-    testPrivateListing,
+    allVideoUrls,
+    outputDir,
     categoryFilter,
-    cookie: cookieCli,
-    includePrivate: includePrivateCli,
     maxStorageGiB,
-  } = parseArgs(process.argv);
+    sourceDescription,
+    uniqueGlobally = false,
+  } = params;
 
-  loadEnvFile();
-  sessionCookieHeader = resolveSessionCookie(cookieCli);
-
-  if (testVideoUrl || testPrivateListing) {
-    if (!sessionCookieHeader) {
-      console.error(
-        "Cookie required for --test / --test-private. Set THISVID_COOKIE in .env (see .env.example).",
-      );
-      process.exit(1);
-    }
-
-    let watchUrl = testVideoUrl;
-    if (testPrivateListing) {
-      const listingHref = listingUrlRaw!;
-      console.log("Finding first private video on listing page 1…");
-      console.log("Listing:", listingHref);
-      const html = await fetchText(listingHref);
-      const privateLinks = extractVideoLinksFromListing(html, true, true);
-      if (privateLinks.length === 0) {
-        console.error(
-          "No private videos on page 1 (or cookie cannot see member listing).",
-        );
-        process.exit(1);
-      }
-      watchUrl = privateLinks[0]!;
-      console.log(`Found ${privateLinks.length} private link(s) on page 1; testing first.`);
-    }
-
-    try {
-      watchUrl = new URL(watchUrl!).href;
-    } catch {
-      console.error("Invalid video URL:", watchUrl);
-      process.exit(1);
-    }
-
-    const testOutputDir = listingUrlRaw
-      ? outputDirForListing(new URL(listingUrlRaw))
-      : VIDEOS_ROOT;
-    await runCookieTest(watchUrl, testOutputDir);
-    return;
-  }
-
-  const includePrivate = includePrivateCli || !!sessionCookieHeader;
-
-  if (!sessionCookieHeader) {
-    console.warn(
-      "No cookie in .env (THISVID_COOKIE), env, or --cookie (needed for member listings and private videos).",
-    );
-  } else if (includePrivate) {
-    console.log("Including private video links from listings (session cookie set).");
-  }
-  if (includePrivate && !sessionCookieHeader) {
-    console.warn(
-      "--include-private without a cookie: private links may be listed but video pages will not download.",
+  const registry = uniqueGlobally
+    ? await GlobalVideoRegistry.load()
+    : undefined;
+  if (registry) {
+    console.log(
+      `Unique mode (-u): ${registry.slugCount} slug(s), ${registry.filenameCount} filename(s) indexed under ${VIDEOS_ROOT}`,
     );
   }
 
-  let listingParsed: URL;
-  try {
-    listingParsed = new URL(listingUrlRaw!);
-  } catch {
-    console.error("Invalid URL:", listingUrlRaw);
-    process.exit(1);
-  }
-
-  const outputDir = outputDirForListing(listingParsed);
-  const memberId = extractMemberId(listingParsed.href);
-
-  console.log("Listing:", listingParsed.href);
-  console.log("Output directory:", outputDir);
-  if (memberId) {
-    console.log("Member ID:", memberId);
-  }
-  if (categoryFilter) {
-    console.log("Category filter (substring, case-insensitive):", categoryFilter);
-  }
-
-  console.log("Fetching first listing page…");
-  const firstPageHtml = await fetchText(listingParsed.href);
-  const lastPage = parseLastPage(firstPageHtml);
-  console.log(`Pages to fetch: 1–${lastPage} (${FETCH_CONCURRENCY} concurrent)`);
-
-  const listingProgress = new PhaseProgress("listing pages", lastPage);
-  const fetchLimit = pLimit(FETCH_CONCURRENCY);
-  const pagePromises = Array.from({ length: lastPage }, (_, i) =>
-    fetchLimit(async () => {
-      const html =
-        i === 0
-          ? firstPageHtml
-          : await fetchText(listingUrlForPage(listingParsed, i + 1));
-      listingProgress.tick();
-      return html;
-    }),
-  );
-  const pagesHtml = await Promise.all(pagePromises);
-  console.log(`Listing pages done (${lastPage} pages).`);
-
-  const seen = new Set<string>();
-  const allVideoUrls: string[] = [];
-  for (const html of pagesHtml) {
-    for (const u of extractVideoLinksFromListing(html, includePrivate)) {
-      if (seen.has(u)) continue;
-      seen.add(u);
-      allVideoUrls.push(u);
-    }
-  }
-  console.log(
-    `Unique video links${includePrivate ? " (public + private)" : ""}: ${allVideoUrls.length}`,
-  );
   if (categoryFilter) {
     console.log(
-      `Category filter "${categoryFilter}" is applied while scanning — only matching videos are downloaded (not all ${allVideoUrls.length} links).`,
-    );
-    console.log(
-      "To download every favourite, omit --category. To only fetch new files, re-running is safe (existing files are skipped).",
+      `Category filter "${categoryFilter}" — only matching videos are downloaded (not all ${allVideoUrls.length} URLs).`,
     );
   }
 
@@ -1072,6 +1260,7 @@ async function main(): Promise<void> {
     exists: 0,
     storageCap: 0,
     duplicate: 0,
+    uniqueSkip: 0,
   };
   const skipped: Array<{ url: string; reason: string }> = [];
 
@@ -1108,12 +1297,18 @@ async function main(): Promise<void> {
 
   const dlLimit = pLimit(DOWNLOAD_CONCURRENCY);
   const downloadTasks: Promise<void>[] = [];
-  /** One active/queued download per output path (same slug from duplicate listing URLs). */
   const downloadPathsActive = new Set<string>();
 
   const enqueueDownload = (job: Extract<ScanJob, { skip: false }>): void => {
-    const safeName = `${sanitizeFilename(job.slug)}.mp4`;
+    const safeName = buildVideoFilename(job);
     const filePath = path.join(outputDir, safeName);
+
+    if (registry?.isAlreadyDownloaded(job.slug, safeName)) {
+      dlStats.uniqueSkip++;
+      logStatus(`unique skip: ${safeName} (${job.slug})`);
+      return;
+    }
+
     if (downloadPathsActive.has(filePath)) {
       dlStats.duplicate++;
       return;
@@ -1129,6 +1324,7 @@ async function main(): Promise<void> {
             await stat(filePath);
             dlStats.exists++;
             logStatus(`exists, skip: ${safeName}`);
+            await registry?.register(job.slug, safeName);
             return;
           } catch {
             /* not on disk */
@@ -1142,6 +1338,7 @@ async function main(): Promise<void> {
             { multiBar: dlMultibar, progressLabel: safeName },
             storageLimiter,
           );
+          await registry?.register(job.slug, safeName);
           dlStats.ok++;
         } catch (e) {
           if (e instanceof StorageCapExceededError) {
@@ -1199,7 +1396,7 @@ async function main(): Promise<void> {
   dlMultibar?.stop();
 
   console.log("\n--- Summary ---");
-  console.log(`Listing URLs scraped:     ${allVideoUrls.length}`);
+  console.log(`${sourceDescription}: ${allVideoUrls.length}`);
   if (categoryFilter) {
     console.log(`Category "${categoryFilter}" matched: ${scanStats.matched}`);
     console.log(`  Category mismatch:      ${scanStats.categorySkip}`);
@@ -1216,6 +1413,9 @@ async function main(): Promise<void> {
   console.log(`  Failed:                 ${dlStats.fail}`);
   if (dlStats.duplicate > 0) {
     console.log(`  Duplicate URLs skipped: ${dlStats.duplicate}`);
+  }
+  if (dlStats.uniqueSkip > 0) {
+    console.log(`  Unique skip (elsewhere): ${dlStats.uniqueSkip}`);
   }
   if (dlStats.storageCap > 0) {
     console.log(`  Storage cap skipped:    ${dlStats.storageCap}`);
@@ -1234,6 +1434,184 @@ async function main(): Promise<void> {
   if (skipped.length > 20) {
     console.log(`  … and ${skipped.length - 20} more skipped (see counts above)`);
   }
+}
+
+async function main(): Promise<void> {
+  const {
+    listingUrl: listingUrlRaw,
+    testVideoUrl,
+    testPrivateListing,
+    categoryFilter,
+    cookie: cookieCli,
+    includePrivate: includePrivateCli,
+    maxStorageGiB,
+    maxPages,
+    urlsFile,
+    outputSubdir,
+    uniqueGlobally,
+  } = parseArgs(process.argv);
+
+  loadEnvFile();
+  sessionCookieHeader = resolveSessionCookie(cookieCli);
+
+  if (testVideoUrl || testPrivateListing) {
+    if (!sessionCookieHeader) {
+      console.error(
+        "Cookie required for --test / --test-private. Set THISVID_COOKIE in .env (see .env.example).",
+      );
+      process.exit(1);
+    }
+
+    let watchUrl = testVideoUrl;
+    if (testPrivateListing) {
+      const listingHref = listingUrlRaw!;
+      console.log("Finding first private video on listing page 1…");
+      console.log("Listing:", listingHref);
+      const html = await fetchText(listingHref);
+      const privateLinks = extractVideoLinksFromListing(html, true, true);
+      if (privateLinks.length === 0) {
+        console.error(
+          "No private videos on page 1 (or cookie cannot see member listing).",
+        );
+        process.exit(1);
+      }
+      watchUrl = privateLinks[0]!;
+      console.log(`Found ${privateLinks.length} private link(s) on page 1; testing first.`);
+    }
+
+    try {
+      watchUrl = new URL(watchUrl!).href;
+    } catch {
+      console.error("Invalid video URL:", watchUrl);
+      process.exit(1);
+    }
+
+    const testOutputDir = resolveOutputDir({
+      outputSubdir,
+      listingUrl: listingUrlRaw ? new URL(listingUrlRaw) : undefined,
+    });
+    await runCookieTest(watchUrl, testOutputDir);
+    return;
+  }
+
+  if (urlsFile) {
+    if (!sessionCookieHeader) {
+      console.warn(
+        "No cookie set — private videos in the list may fail (set THISVID_COOKIE in .env).",
+      );
+    }
+    const allVideoUrls = await readVideoUrlsFromFile(urlsFile);
+    const outputDir = resolveOutputDir({ outputSubdir: outputSubdir ?? "urls" });
+    console.log("URLs file:", path.isAbsolute(urlsFile) ? urlsFile : path.join(process.cwd(), urlsFile));
+    console.log(`Extracted ${allVideoUrls.length} video URL(s)`);
+    console.log("Output directory:", outputDir);
+    await runDownloadPipeline({
+      allVideoUrls,
+      outputDir,
+      categoryFilter,
+      maxStorageGiB,
+      sourceDescription: "URLs from file",
+      uniqueGlobally,
+    });
+    return;
+  }
+
+  const includePrivate = includePrivateCli || !!sessionCookieHeader;
+
+  if (!sessionCookieHeader) {
+    console.warn(
+      "No cookie in .env (THISVID_COOKIE), env, or --cookie (needed for member listings and private videos).",
+    );
+  } else if (includePrivate) {
+    console.log("Including private video links from listings (session cookie set).");
+  }
+  if (includePrivate && !sessionCookieHeader) {
+    console.warn(
+      "--include-private without a cookie: private links may be listed but video pages will not download.",
+    );
+  }
+
+  let listingParsed: URL;
+  try {
+    listingParsed = new URL(listingUrlRaw!);
+  } catch {
+    console.error("Invalid URL:", listingUrlRaw);
+    process.exit(1);
+  }
+
+  const outputDir = resolveOutputDir({
+    outputSubdir,
+    listingUrl: listingParsed,
+  });
+  const memberId = extractMemberId(listingParsed.href);
+
+  console.log("Listing:", listingParsed.href);
+  console.log("Output directory:", outputDir);
+  if (memberId) {
+    console.log("Member ID:", memberId);
+  }
+  if (categoryFilter) {
+    console.log("Category filter (substring, case-insensitive):", categoryFilter);
+  }
+
+  console.log("Fetching first listing page…");
+  const firstPageHtml = await fetchText(listingParsed.href);
+  const lastPageListed = parseLastPage(firstPageHtml);
+  const pagesToFetch =
+    maxPages !== undefined
+      ? Math.min(lastPageListed, maxPages)
+      : lastPageListed;
+  if (maxPages !== undefined && pagesToFetch < lastPageListed) {
+    console.log(
+      `Pages to fetch: 1–${pagesToFetch} (--max-pages ${maxPages}; listing has ${lastPageListed} total)`,
+    );
+  } else {
+    console.log(
+      `Pages to fetch: 1–${pagesToFetch} (${FETCH_CONCURRENCY} concurrent)`,
+    );
+  }
+
+  const listingProgress = new PhaseProgress("listing pages", pagesToFetch);
+  const fetchLimit = pLimit(FETCH_CONCURRENCY);
+  const pagePromises = Array.from({ length: pagesToFetch }, (_, i) =>
+    fetchLimit(async () => {
+      const html =
+        i === 0
+          ? firstPageHtml
+          : await fetchText(listingUrlForPage(listingParsed, i + 1));
+      listingProgress.tick();
+      return html;
+    }),
+  );
+  const pagesHtml = await Promise.all(pagePromises);
+  console.log(`Listing pages done (${pagesToFetch} pages).`);
+
+  const seen = new Set<string>();
+  const allVideoUrls: string[] = [];
+  for (const html of pagesHtml) {
+    for (const u of extractVideoLinksFromListing(html, includePrivate)) {
+      if (seen.has(u)) continue;
+      seen.add(u);
+      allVideoUrls.push(u);
+    }
+  }
+  console.log(
+    `Unique video links${includePrivate ? " (public + private)" : ""}: ${allVideoUrls.length}`,
+  );
+  if (categoryFilter) {
+    console.log(
+      "To download every favourite, omit --category. Re-running skips files already on disk.",
+    );
+  }
+
+  await runDownloadPipeline({
+    allVideoUrls,
+    outputDir,
+    categoryFilter,
+    maxStorageGiB,
+    sourceDescription: "Listing URLs scraped",
+    uniqueGlobally,
+  });
 }
 
 main().catch((e) => {

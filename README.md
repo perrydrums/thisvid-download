@@ -84,6 +84,8 @@ Output files:
 
 To change which IDs use the flat folder, edit `FLAT_OUTPUT_MEMBER_IDS` in `download.ts`.
 
+Downloaded files are named from the watch page: `Title - AuthorName (memberId) [tag1, tag2].mp4` (author/uploader from `a.author`; tags from `ul.description`).
+
 ## Options
 
 | Flag | Description |
@@ -91,6 +93,10 @@ To change which IDs use the flat folder, edit `FLAT_OUTPUT_MEMBER_IDS` in `downl
 | `--category`, `-c <text>` | Only download videos whose categories contain this substring (case-insensitive). |
 | `--cookie "<string>"` | Session cookie header value (overrides `.env`). |
 | `--include-private` | Include private thumbs on listings even without inferring from cookie (still needs cookie to fetch watch pages). |
+| `--output-dir <name>`, `-o`, `--folder <name>` | Save under `./videos/<name>/` (overrides member-id subfolder). |
+| `--unique`, `-u` | Skip download if the video slug or target filename already exists anywhere under `./videos/`. |
+| `--urls-file <path>`, `-f` | Download videos from a text file (extracts `https://thisvid.com/videos/…` from any line). |
+| `--max-pages <n>`, `--pages <n>` | Only scrape listing pages 1 through *n* (default: all pages). |
 | `--max-gb <n>` | Stop starting new downloads when `./videos` total size would exceed *n* gibibytes. |
 | `--test <video-url>` | Test mode: download one watch page to `_cookie-test-*.mp4`. |
 | `--test-private <listing-url>` | Test mode: first private video on listing page 1. |
@@ -106,11 +112,17 @@ npx tsx download.ts "https://thisvid.com/members/3129565/favourite_videos/1/"
 # Another member’s favourites (./videos/6639837/)
 npx tsx download.ts "https://thisvid.com/members/6639837/favourite_videos/1/"
 
-# Favourites + category filter
+# Favourites + category filter, first 5 listing pages only
+npx tsx download.ts "https://thisvid.com/members/3129565/favourite_videos/1/" --category scat --max-pages 5
+
+# Another member’s favourites
 npx tsx download.ts "https://thisvid.com/members/6639837/favourite_videos/1/" --category scat
 
 # Cap size for that member’s folder only (50 GiB under ./videos/6639837/)
 npx tsx download.ts "https://thisvid.com/members/6639837/favourite_videos/1/" --max-gb 50
+
+# URL list + custom folder + skip duplicates already in ./videos/
+npx tsx download.ts --urls-file lalala.txt --folder lalala --unique
 ```
 
 ## Project layout
